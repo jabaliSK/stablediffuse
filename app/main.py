@@ -15,6 +15,7 @@ import threading
 import time
 import re
 import random
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from datetime import datetime
 from typing import Optional
@@ -26,7 +27,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from diffusers import StableDiffusionXLPipeline, DPMSolverMultistepScheduler
+from diffusers import AutoencoderKL, StableDiffusionXLPipeline, DPMSolverMultistepScheduler
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
@@ -81,7 +82,9 @@ load_vault_pubkey()
 
 # Continuous Generation Server State (survives mobile browser sleep/disconnect)
 CONTINUOUS_LOCK = threading.Lock()
-GPU_LOCK = threading.Lock()  # Prevents concurrent requests from colliding on GPU VRAM
+GPU_LOCK = threading.Lock()  # Serializes GPU inference only (I/O & encryption run off-lock)
+IO_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="img-io")
+MANIFEST_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="manifest-io")
 CONTINUOUS_RUNNING = False
 CONTINUOUS_STATS = {
     "active": False,
@@ -102,17 +105,36 @@ class ModelManager:
     def load_model(self):
         print(f"🚀 Loading SDXL model {MODEL_ID} on {self.device}...")
         
-        # Enable Ampere/Ada TensorFloat-32 (TF32) and CuDNN benchmark for massive speedups
+        # Enable Ampere/Ada TensorFloat-32 (TF32), CuDNN benchmark, and fused SDPA kernels
         if torch.cuda.is_available():
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
             torch.backends.cudnn.benchmark = True
-            print("⚡ TF32 matrix multiplication & CuDNN benchmark enabled.")
+            if hasattr(torch.backends.cuda, "enable_flash_sdp"):
+                torch.backends.cuda.enable_flash_sdp(True)
+            if hasattr(torch.backends.cuda, "enable_mem_efficient_sdp"):
+                torch.backends.cuda.enable_mem_efficient_sdp(True)
+            print("⚡ TF32, CuDNN benchmark & fused SDPA attention enabled.")
         
+        # Load fp16-fixed SDXL VAE on CUDA (same quality, avoids slow fp32 upcast on decode)
+        vae = None
+        if self.device == "cuda":
+            try:
+                vae = AutoencoderKL.from_pretrained(
+                    "madebyollin/sdxl-vae-fp16-fix",
+                    torch_dtype=self.dtype,
+                    use_safetensors=True,
+                )
+                print("⚡ Loaded fp16-fixed SDXL VAE (fast native fp16 decode).")
+            except Exception as e:
+                print(f"⚠️ Could not load fp16-fixed VAE, using default VAE: {e}")
+
         # Load SDXL pipeline from HuggingFace (try fp16 safetensors variant first on CUDA)
         load_kwargs = {"use_safetensors": True}
         if self.device == "cuda":
             load_kwargs["variant"] = "fp16"
+        if vae is not None:
+            load_kwargs["vae"] = vae
 
         try:
             pipe = StableDiffusionXLPipeline.from_pretrained(
@@ -122,10 +144,13 @@ class ModelManager:
             )
         except Exception:
             # Fallback for custom SDXL checkpoints without an fp16 variant
+            fallback_kwargs = {"use_safetensors": True}
+            if vae is not None:
+                fallback_kwargs["vae"] = vae
             pipe = StableDiffusionXLPipeline.from_pretrained(
                 MODEL_ID,
                 torch_dtype=self.dtype,
-                use_safetensors=True,
+                **fallback_kwargs,
             )
 
         # Use DPM++ 2M Karras for fast, sharp SDXL generation in ~25 steps
@@ -138,7 +163,7 @@ class ModelManager:
             total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             print(f"Detected GPU with {total_vram_gb:.1f} GB VRAM")
             
-            # SDXL uses ~7GB VRAM in fp16, allowing higher parallel batch sizes
+            # SDXL uses ~7GB VRAM in fp16, allowing large parallel batches on 48GB A40/A6000
             if total_vram_gb < 12:
                 pipe.enable_model_cpu_offload()
                 if hasattr(pipe, "vae") and pipe.vae is not None:
@@ -148,7 +173,12 @@ class ModelManager:
                 print("✅ Model CPU offload & VAE tiling enabled (<12GB VRAM, parallel_chunk=1).")
             else:
                 pipe.to("cuda")
-                if total_vram_gb >= 24:
+                if total_vram_gb >= 40:
+                    self.parallel_chunk = 6
+                    if hasattr(pipe, "vae") and pipe.vae is not None:
+                        pipe.vae.disable_slicing()
+                        pipe.vae.disable_tiling()
+                elif total_vram_gb >= 24:
                     self.parallel_chunk = 4
                     if hasattr(pipe, "vae") and pipe.vae is not None:
                         pipe.vae.disable_slicing()
@@ -157,6 +187,20 @@ class ModelManager:
                     self.parallel_chunk = 2
                     if hasattr(pipe, "vae") and pipe.vae is not None:
                         pipe.vae.enable_slicing()
+
+                # Channels-last (NHWC) accelerates Ampere/Ada Tensor Core convolutions losslessly
+                pipe.unet.to(memory_format=torch.channels_last)
+                if hasattr(pipe, "vae") and pipe.vae is not None:
+                    pipe.vae.to(memory_format=torch.channels_last)
+
+                # Optional torch.compile on UNet for ~20-30% extra speed (dynamic shapes supported)
+                if os.environ.get("ENABLE_TORCH_COMPILE", "1") == "1":
+                    try:
+                        pipe.unet = torch.compile(pipe.unet, mode="default", dynamic=True)
+                        print("⚡ torch.compile enabled on SDXL UNet (dynamic shapes).")
+                    except Exception as e:
+                        print(f"⚠️ torch.compile skipped: {e}")
+
                 print(f"✅ SDXL loaded fully into GPU VRAM (parallel_chunk={self.parallel_chunk}).")
         else:
             pipe.to("cpu")
@@ -166,18 +210,18 @@ class ModelManager:
         print("✅ SDXL Ready.")
 
     def warmup(self):
-        """Warm up CUDA kernels and pipeline at startup to eliminate first-request latency."""
+        """Warm up CUDA kernels and compiled UNet at startup to eliminate first-request latency."""
         if not self.pipe or self.device != "cuda":
             return
-        print("🔥 Warming up SDXL pipeline on GPU...")
+        print("🔥 Warming up SDXL pipeline on GPU (compiles kernels on first pass)...")
         try:
             with torch.inference_mode():
                 self.pipe(
                     prompt="warmup",
-                    num_inference_steps=1,
-                    guidance_scale=1.0,
-                    width=512,
-                    height=512,
+                    num_inference_steps=2,
+                    guidance_scale=7.0,
+                    width=640,
+                    height=1088,
                 )
             torch.cuda.empty_cache()
             print("✅ GPU warmup complete.")
@@ -226,6 +270,8 @@ async def lifespan(app: FastAPI):
     yield
     with CONTINUOUS_LOCK:
         CONTINUOUS_RUNNING = False
+    IO_EXECUTOR.shutdown(wait=False)
+    MANIFEST_EXECUTOR.shutdown(wait=False)
 
 # --- FastAPI Setup ---
 app = FastAPI(title=APP_TITLE, lifespan=lifespan)
@@ -324,172 +370,219 @@ def save_image_with_metadata(img, meta, run_dir, pubkey_b64: Optional[str] = Non
         pnginfo.add_text(str(k), str(v))
     
     file_path = os.path.join(run_dir, meta["file"])
+    # compress_level=1 is 100% lossless PNG while ~4-5x faster on CPU than default level 6
     if pubkey_b64:
         buf = io.BytesIO()
-        img.save(buf, format="PNG", pnginfo=pnginfo)
+        img.save(buf, format="PNG", pnginfo=pnginfo, compress_level=1)
         encrypted_blob = encrypt_bytes_for_vault(buf.getvalue(), pubkey_b64)
         buf.close()
         with open(file_path, "wb") as ef:
             ef.write(encrypted_blob)
-            ef.flush()
     else:
-        img.save(file_path, format="PNG", pnginfo=pnginfo)
+        img.save(file_path, format="PNG", pnginfo=pnginfo, compress_level=1)
     return file_path
 
-def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
-    """Generates images in parallel chunks and saves them to disk before responding."""
-    global GALLERY_CACHE
-    
-    with GPU_LOCK:
-        # Ensure dimensions are clamped and multiples of 8 (required for SDXL)
-        width = max(256, min(2048, (int(req_dict.get('width') or 1024) // 8) * 8))
-        height = max(256, min(2048, (int(req_dict.get('height') or 1024) // 8) * 8))
-        steps = max(1, min(100, int(req_dict.get('steps') or 25)))
-        guidance = float(req_dict.get('guidance') if req_dict.get('guidance') is not None else 7.0)
-        negative_prompt = req_dict.get('negative_prompt')
-        if negative_prompt is None:
-            negative_prompt = DEFAULT_NEG_PROMPT
-        batch_size = max(1, min(12, int(req_dict.get('batch_size') or 1)))
-        
-        # SDXL parallel batching: 4 on 24GB+ GPUs, 2 on 12-23GB, 1 on <12GB/CPU
-        parallel_chunk = manager.parallel_chunk
-        
-        response_data = []
-        manifest_path = os.path.join(run_dir, "manifest.jsonl")
-        total_generated = 0
-        vault_pubkey = get_vault_pubkey()
-        
+def persist_single_image(img, seed_val, img_idx, req_dict, ts, run_dir, run_folder, vault_pubkey):
+    """Encodes PNG, optionally encrypts with NaCl, and writes to disk (runs off GPU_LOCK)."""
+    ext = "enc" if vault_pubkey else "png"
+    filename = f"image_{img_idx}.{ext}"
+    url = f"/images/{run_folder}/{filename}"
+    sensitive_meta = {
+        "file": filename,
+        "seed": seed_val,
+        "prompt": req_dict['prompt'],
+        "params": req_dict,
+        "timestamp": ts,
+        "url": url,
+    }
+    save_image_with_metadata(img, sensitive_meta, run_dir, vault_pubkey)
+
+    if vault_pubkey:
+        enc_meta_b64 = base64.b64encode(
+            encrypt_bytes_for_vault(json.dumps(sensitive_meta).encode("utf-8"), vault_pubkey)
+        ).decode("ascii")
+        stored_record = {
+            "file": filename,
+            "timestamp": ts,
+            "url": url,
+            "encrypted": True,
+            "encrypted_meta": enc_meta_b64,
+        }
+        response_item = {
+            "url": url,
+            "encrypted": True,
+            "encrypted_meta": enc_meta_b64,
+        }
+    else:
+        stored_record = sensitive_meta
+        response_item = {
+            "url": url,
+            "seed": seed_val,
+        }
+
+    return stored_record, response_item
+
+def _finalize_io_batch(io_futures, manifest_path):
+    """Collects completed parallel I/O tasks, writes manifest.jsonl, and updates GALLERY_CACHE."""
+    records = []
+    response_data = []
+    for fut in io_futures:
+        stored_record, response_item = fut.result()
+        records.append(stored_record)
+        response_data.append(response_item)
+
+    if records:
         with open(manifest_path, "a", encoding="utf-8") as f:
-            while total_generated < batch_size:
-                current_chunk = min(parallel_chunk, batch_size - total_generated)
-                chunk_seeds = [base_seed + total_generated + j for j in range(current_chunk)]
-                
-                with torch.inference_mode():
-                    if current_chunk > 1:
-                        generators = [torch.Generator(device="cpu").manual_seed(s) for s in chunk_seeds]
-                        output = manager.pipe(
-                            prompt=req_dict['prompt'],
-                            negative_prompt=negative_prompt,
-                            num_inference_steps=steps,
-                            guidance_scale=guidance,
-                            width=width,
-                            height=height,
-                            num_images_per_prompt=current_chunk,
-                            generator=generators,
-                        )
-                        chunk_images = output.images
-                    else:
-                        generator = torch.Generator(device="cpu").manual_seed(chunk_seeds[0])
-                        output = manager.pipe(
-                            prompt=req_dict['prompt'],
-                            negative_prompt=negative_prompt,
-                            num_inference_steps=steps,
-                            guidance_scale=guidance,
-                            width=width,
-                            height=height,
-                            generator=generator,
-                        )
-                        chunk_images = output.images
-                
-                for j, img in enumerate(chunk_images):
-                    img_idx = total_generated + j
-                    seed_val = chunk_seeds[j]
-                    ext = "enc" if vault_pubkey else "png"
-                    filename = f"image_{img_idx}.{ext}"
-                    url = f"/images/{run_folder}/{filename}"
-                    sensitive_meta = {
-                        "file": filename,
-                        "seed": seed_val,
-                        "prompt": req_dict['prompt'],
-                        "params": req_dict,
-                        "timestamp": ts,
-                        "url": url,
-                    }
-                    save_image_with_metadata(img, sensitive_meta, run_dir, vault_pubkey)
+            for rec in records:
+                f.write(json.dumps(rec) + "\n")
+            f.flush()
+        with GALLERY_LOCK:
+            for rec in records:
+                GALLERY_CACHE.insert(0, rec)
 
-                    if vault_pubkey:
-                        enc_meta_b64 = base64.b64encode(
-                            encrypt_bytes_for_vault(json.dumps(sensitive_meta).encode("utf-8"), vault_pubkey)
-                        ).decode("ascii")
-                        stored_record = {
-                            "file": filename,
-                            "timestamp": ts,
-                            "url": url,
-                            "encrypted": True,
-                            "encrypted_meta": enc_meta_b64,
-                        }
-                        response_item = {
-                            "url": url,
-                            "encrypted": True,
-                            "encrypted_meta": enc_meta_b64,
-                        }
-                    else:
-                        stored_record = sensitive_meta
-                        response_item = {
-                            "url": url,
-                            "seed": seed_val,
-                        }
+    return response_data
 
-                    f.write(json.dumps(stored_record) + "\n")
-                    f.flush()
-                    with GALLERY_LOCK:
-                        GALLERY_CACHE.insert(0, stored_record)
-                    response_data.append(response_item)
-                
-                total_generated += current_chunk
-                
-        return response_data
+def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder, wait_for_io: bool = True):
+    """Generates images in parallel GPU chunks while overlapping PNG encoding & encryption on CPU."""
+    # Ensure dimensions are clamped and multiples of 8 (required for SDXL)
+    width = max(256, min(2048, (int(req_dict.get('width') or 1024) // 8) * 8))
+    height = max(256, min(2048, (int(req_dict.get('height') or 1024) // 8) * 8))
+    steps = max(1, min(100, int(req_dict.get('steps') or 25)))
+    guidance = float(req_dict.get('guidance') if req_dict.get('guidance') is not None else 7.0)
+    negative_prompt = req_dict.get('negative_prompt')
+    if negative_prompt is None:
+        negative_prompt = DEFAULT_NEG_PROMPT
+    batch_size = max(1, min(12, int(req_dict.get('batch_size') or 1)))
+
+    # SDXL parallel batching: 6 on 40GB+ GPUs (A40/A6000), 4 on 24GB+, 2 on 12-23GB, 1 on <12GB
+    parallel_chunk = manager.parallel_chunk
+    manifest_path = os.path.join(run_dir, "manifest.jsonl")
+    vault_pubkey = get_vault_pubkey()
+    io_futures = []
+    total_generated = 0
+
+    while total_generated < batch_size:
+        current_chunk = min(parallel_chunk, batch_size - total_generated)
+        chunk_seeds = [base_seed + total_generated + j for j in range(current_chunk)]
+
+        # Hold GPU_LOCK ONLY during GPU diffusion; CPU encoding/encryption runs in parallel off-lock
+        with GPU_LOCK:
+            with torch.inference_mode():
+                if current_chunk > 1:
+                    generators = [torch.Generator(device="cpu").manual_seed(s) for s in chunk_seeds]
+                    output = manager.pipe(
+                        prompt=req_dict['prompt'],
+                        negative_prompt=negative_prompt,
+                        num_inference_steps=steps,
+                        guidance_scale=guidance,
+                        width=width,
+                        height=height,
+                        num_images_per_prompt=current_chunk,
+                        generator=generators,
+                    )
+                    chunk_images = output.images
+                else:
+                    generator = torch.Generator(device="cpu").manual_seed(chunk_seeds[0])
+                    output = manager.pipe(
+                        prompt=req_dict['prompt'],
+                        negative_prompt=negative_prompt,
+                        num_inference_steps=steps,
+                        guidance_scale=guidance,
+                        width=width,
+                        height=height,
+                        generator=generator,
+                    )
+                    chunk_images = output.images
+
+        # Dispatch PNG encoding + NaCl encryption + disk writes immediately across CPU threads
+        for j, img in enumerate(chunk_images):
+            img_idx = total_generated + j
+            seed_val = chunk_seeds[j]
+            io_futures.append(
+                IO_EXECUTOR.submit(
+                    persist_single_image,
+                    img,
+                    seed_val,
+                    img_idx,
+                    req_dict,
+                    ts,
+                    run_dir,
+                    run_folder,
+                    vault_pubkey,
+                )
+            )
+
+        total_generated += current_chunk
+
+    if wait_for_io:
+        return _finalize_io_batch(io_futures, manifest_path)
+
+    return MANIFEST_EXECUTOR.submit(_finalize_io_batch, io_futures, manifest_path)
 
 class VaultPubkeyRequest(BaseModel):
     pubkey: str
     overwrite: bool = False
 
 def continuous_worker(params: dict):
-    """Server-side worker: keeps generating images on GPU even if mobile client disconnects."""
+    """Server-side worker: overlaps CPU PNG/Vault I/O with the next GPU pass for zero GPU idle time."""
     global CONTINUOUS_RUNNING, CONTINUOUS_STATS
     label = "[Encrypted Vault Active]" if get_vault_pubkey() else f"{params.get('prompt', '')[:40]}..."
     print(f"🔄 [Background Worker] Continuous generation started: {label}")
-    
+
+    pending_finalize = None
+
+    def flush_pending(fut):
+        if fut is None:
+            return
+        try:
+            results = fut.result()
+            with CONTINUOUS_LOCK:
+                if results:
+                    CONTINUOUS_STATS["total_generated"] += len(results)
+                    CONTINUOUS_STATS["last_image"] = results[-1]["url"]
+        except Exception as io_err:
+            print(f"⚠️ [Background Worker] Error saving/encrypting batch: {io_err}")
+
     while True:
         with CONTINUOUS_LOCK:
             if not CONTINUOUS_RUNNING:
                 break
-                
+
         try:
             base_seed = torch.randint(0, 2**31 - 1, (1,)).item()
             ts = datetime.now().strftime("%Y%m%d_%H%M%S")
             run_folder = f"run_{ts}_{base_seed}"
             run_dir = os.path.join(OUTPUT_DIR, run_folder)
             os.makedirs(run_dir, exist_ok=True)
-            
-            # Generate 1 or 2 images per continuous step
+
             chunk_params = dict(params)
-            
+
             # Continuous-Only Variance: Resolve inline wildcards {a|b|c} (Option 2)
             raw_prompt = params.get("prompt", "")
             iter_prompt = resolve_wildcards(raw_prompt)
-            
+
             # Continuous-Only Variance: Apply subtle photoshoot variance if toggled (Option 1)
             if params.get("auto_variance"):
                 iter_prompt = apply_photoshoot_variance(iter_prompt)
-                
+
             chunk_params["prompt"] = iter_prompt
             chunk_params["batch_size"] = min(manager.parallel_chunk, int(params.get("batch_size") or 1))
-            
-            results = generate_and_save_sync(chunk_params, base_seed, ts, run_dir, run_folder)
-            
-            with CONTINUOUS_LOCK:
-                if results:
-                    CONTINUOUS_STATS["total_generated"] += len(results)
-                    CONTINUOUS_STATS["last_image"] = results[-1]["url"]
-                    
-            time.sleep(0.5)
+
+            # Run current GPU batch while previous batch's CPU PNG/Vault I/O finishes in parallel
+            new_finalize = generate_and_save_sync(
+                chunk_params, base_seed, ts, run_dir, run_folder, wait_for_io=False
+            )
+            flush_pending(pending_finalize)
+            pending_finalize = new_finalize
+
+            time.sleep(0.05)
         except Exception as e:
             print(f"⚠️ [Background Worker] Error during continuous generation: {e}")
             if "out of memory" in str(e).lower() and torch.cuda.is_available():
                 torch.cuda.empty_cache()
             time.sleep(2)
-            
+
+    flush_pending(pending_finalize)
     print("🛑 [Background Worker] Continuous generation stopped.")
 
 # --- Endpoints ---

@@ -12,14 +12,27 @@ import {
   ContinuousStatus 
 } from '../services/api';
 
-const ASPECT_RATIOS = [
-  { label: 'Full Body (9:16)', width: 768, height: 1344, desc: 'Best for standing & action' },
-  { label: 'Portrait (3:4)', width: 896, height: 1152, desc: 'Half body & fashion' },
-  { label: 'Square (1:1)', width: 1024, height: 1024, desc: 'Standard 1024px' },
-  { label: 'Landscape (16:9)', width: 1344, height: 768, desc: 'Wide cinema' },
-];
+type ResolutionTier = '720p' | '1080p';
 
-const BATCH_PRESETS = [1, 2, 4, 8, 12];
+const ASPECT_RATIOS: Record<
+  ResolutionTier,
+  Array<{ label: string; width: number; height: number; desc: string }>
+> = {
+  '720p': [
+    { label: 'Full Body (9:16)', width: 640, height: 1088, desc: '640×1088 • Fast SDXL' },
+    { label: 'Portrait (3:4)', width: 768, height: 1024, desc: '768×1024 • Crisp 3:4' },
+    { label: 'Square (1:1)', width: 832, height: 832, desc: '832×832 • Fast 1:1' },
+    { label: 'Landscape (16:9)', width: 1088, height: 640, desc: '1088×640 • Wide' },
+  ],
+  '1080p': [
+    { label: 'Full Body (9:16)', width: 768, height: 1344, desc: '768×1344 • Max detail' },
+    { label: 'Portrait (3:4)', width: 896, height: 1152, desc: '896×1152 • Max detail' },
+    { label: 'Square (1:1)', width: 1024, height: 1024, desc: '1024×1024 • Full 1MP' },
+    { label: 'Landscape (16:9)', width: 1344, height: 768, desc: '1344×768 • Max detail' },
+  ],
+};
+
+const BATCH_PRESETS = [1, 2, 4, 6, 12];
 
 // Accurate heuristic matching CLIP/T5 tokenizer token counts
 const countTokens = (text: string): number => {
@@ -35,6 +48,7 @@ export default function GeneratePage() {
   const [prompt, setPrompt] = useState('');
   const [negativePrompt, setNegativePrompt] = useState(DEFAULT_NEG_PROMPT);
   const [batchSize, setBatchSize] = useState<number | string>(1);
+  const [resolutionTier, setResolutionTier] = useState<ResolutionTier>('720p');
   const [aspectIndex, setAspectIndex] = useState(0); // Default to Full Body 9:16
   const [steps, setSteps] = useState(25); // SDXL DPM++ 2M Karras sweet spot: 20-30 steps
   const [guidance, setGuidance] = useState(7.0); // SDXL default guidance scale
@@ -54,7 +68,8 @@ export default function GeneratePage() {
   });
   const hasHydratedPromptRef = useRef(false);
 
-  const selectedAspect = ASPECT_RATIOS[aspectIndex];
+  const activeAspects = ASPECT_RATIOS[resolutionTier];
+  const selectedAspect = activeAspects[aspectIndex];
   const tokenCount = countTokens(prompt);
 
   const getTokenColor = (count: number) => {
@@ -201,11 +216,37 @@ export default function GeneratePage() {
           />
         </div>
 
-        {/* Aspect Ratio Selector */}
+        {/* Aspect Ratio & Resolution Tier Selector */}
         <div className="space-y-2">
-          <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider">Aspect Ratio</label>
+          <div className="flex items-center justify-between">
+            <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider">Aspect Ratio</label>
+            <div className="flex rounded-lg bg-zinc-900 border border-white/5 p-0.5 text-[11px] font-medium">
+              <button
+                type="button"
+                onClick={() => setResolutionTier('720p')}
+                className={`px-2 py-0.5 rounded-md transition-colors ${
+                  resolutionTier === '720p'
+                    ? 'bg-indigo-500 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                720p Fast
+              </button>
+              <button
+                type="button"
+                onClick={() => setResolutionTier('1080p')}
+                className={`px-2 py-0.5 rounded-md transition-colors ${
+                  resolutionTier === '1080p'
+                    ? 'bg-indigo-500 text-white'
+                    : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                1080p HD
+              </button>
+            </div>
+          </div>
           <div className="grid grid-cols-2 gap-2">
-            {ASPECT_RATIOS.map((item, idx) => (
+            {activeAspects.map((item, idx) => (
               <button
                 type="button"
                 key={item.label}
