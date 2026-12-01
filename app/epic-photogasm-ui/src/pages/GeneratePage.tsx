@@ -2,6 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'motion/react';
 import { Wand2, Loader2, Play, Square, SlidersHorizontal, CheckCircle2, Images, Sparkles } from 'lucide-react';
 import { Link } from 'react-router-dom';
+import EncryptedImage from '../components/EncryptedImage';
 import { 
   generateImages, 
   ImageMeta, 
@@ -397,7 +398,7 @@ export default function GeneratePage() {
                 transition={{ delay: 0.05 }}
                 className="aspect-square rounded-2xl overflow-hidden bg-zinc-900 border border-white/5 relative group"
               >
-                <img src={img.url} alt="Generated" className="w-full h-full object-cover" />
+                <EncryptedImage src={img.url} alt="Generated" className="w-full h-full object-cover" />
                 <div className="absolute inset-x-0 bottom-0 p-3 bg-gradient-to-t from-black/80 to-transparent opacity-0 group-hover:opacity-100 transition-opacity">
                   <p className="text-[10px] text-zinc-300 font-mono">Seed: {img.seed}</p>
                 </div>

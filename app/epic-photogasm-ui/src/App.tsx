@@ -3,16 +3,33 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import { useState } from 'react';
+import { useState, useEffect, useCallback } from 'react';
 import { Routes, Route, Link, useLocation } from 'react-router-dom';
 import { motion, AnimatePresence } from 'motion/react';
-import { Image as ImageIcon, Grid, Settings } from 'lucide-react';
+import { Image as ImageIcon, Grid, Settings, ShieldCheck, AlertTriangle } from 'lucide-react';
 import GeneratePage from './pages/GeneratePage';
 import GalleryPage from './pages/GalleryPage';
+import VaultModal from './components/VaultModal';
+import { syncVaultWithServer, VaultSyncState } from './services/vault';
+import { API_URL } from './config';
 
 export default function App() {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [vaultState, setVaultState] = useState<VaultSyncState>({ status: 'offline' });
+  const [vaultVersion, setVaultVersion] = useState(0);
   const location = useLocation();
+
+  const refreshVault = useCallback(async () => {
+    const state = await syncVaultWithServer(API_URL);
+    setVaultState(state);
+    setVaultVersion((v) => v + 1);
+  }, []);
+
+  useEffect(() => {
+    refreshVault();
+  }, [refreshVault]);
+
+  const needsKey = vaultState.status === 'needs_key' || vaultState.status === 'mismatch';
 
   return (
     <div className="flex flex-col h-[100dvh] bg-zinc-950 overflow-hidden">
@@ -23,9 +40,22 @@ export default function App() {
         </h1>
         <button 
           onClick={() => setIsSettingsOpen(true)}
-          className="p-2 -mr-2 text-zinc-400 hover:text-zinc-100 transition-colors"
+          className="flex items-center gap-2 px-2.5 py-1.5 -mr-2 rounded-full border border-white/10 bg-white/5 hover:bg-white/10 text-zinc-300 transition-colors"
+          title="Encryption Vault Settings"
         >
-          <Settings className="w-5 h-5" />
+          {vaultState.status === 'unlocked' && (
+            <>
+              <ShieldCheck className="w-4 h-4 text-emerald-400" />
+              <span className="text-[11px] font-medium text-emerald-300">Encrypted</span>
+            </>
+          )}
+          {needsKey && (
+            <>
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
+              <span className="text-[11px] font-medium text-amber-300">Unlock Vault</span>
+            </>
+          )}
+          <Settings className="w-4 h-4 text-zinc-400" />
         </button>
       </header>
 
@@ -52,7 +82,7 @@ export default function App() {
                 transition={{ duration: 0.2 }}
                 className="absolute inset-0 overflow-y-auto"
               >
-                <GalleryPage />
+                <GalleryPage key={vaultVersion} />
               </motion.div>
             } />
           </Routes>
@@ -80,6 +110,13 @@ export default function App() {
           <span className="text-[10px] font-medium uppercase tracking-wider">Gallery</span>
         </Link>
       </nav>
+      {/* Vault & Encryption Settings Modal */}
+      <VaultModal
+        isOpen={isSettingsOpen}
+        onClose={() => setIsSettingsOpen(false)}
+        vaultState={vaultState}
+        onVaultUpdated={refreshVault}
+      />
     </div>
   );
 }

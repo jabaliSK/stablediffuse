@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
 import { X, ChevronLeft, ChevronRight, Info, ExternalLink } from 'lucide-react';
 import { ImageMeta } from '../services/api';
+import { resolveEncryptedImageUrl } from '../services/vault';
 
 interface CarouselProps {
   images: ImageMeta[];
@@ -50,6 +51,32 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
   };
 
   const currentImage = images[imageIndex];
+  const [resolvedUrl, setResolvedUrl] = useState<string>(
+    currentImage?.url && !currentImage.url.endsWith('.enc') ? currentImage.url : ''
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!currentImage?.url) {
+      setResolvedUrl('');
+      return;
+    }
+    if (!currentImage.url.endsWith('.enc')) {
+      setResolvedUrl(currentImage.url);
+      return;
+    }
+    setResolvedUrl('');
+    resolveEncryptedImageUrl(currentImage.url)
+      .then((url) => {
+        if (!cancelled) setResolvedUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setResolvedUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentImage?.url]);
 
   return (
     <motion.div
@@ -64,9 +91,10 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
           {imageIndex + 1} / {images.length}
         </div>
         <div className="flex items-center gap-4 pointer-events-auto">
-          {/* NEW: Open in new tab button */}
+          {/* Open / download decrypted image */}
           <a 
-            href={currentImage.url}
+            href={resolvedUrl || '#'}
+            download={currentImage.encrypted ? `flux_${currentImage.seed || 'image'}.png` : undefined}
             target="_blank"
             rel="noopener noreferrer"
             className="p-2 bg-white/10 hover:bg-white/20 text-zinc-300 rounded-full transition-colors flex items-center justify-center min-w-[44px] min-h-[44px]"
@@ -99,7 +127,7 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
         <AnimatePresence initial={false} custom={direction}>
           <motion.img
             key={page}
-            src={currentImage.url}
+            src={resolvedUrl || undefined}
             custom={direction}
             variants={{
               enter: (direction: number) => ({

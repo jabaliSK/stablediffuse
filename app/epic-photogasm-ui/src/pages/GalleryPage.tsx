@@ -3,6 +3,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { Loader2 } from 'lucide-react';
 import { fetchGallery, ImageMeta } from '../services/api';
 import Carousel from '../components/Carousel';
+import EncryptedImage from '../components/EncryptedImage';
 
 export default function GalleryPage() {
   const [images, setImages] = useState<ImageMeta[]>([]);
@@ -66,7 +67,7 @@ export default function GalleryPage() {
               className="aspect-square bg-zinc-900 relative cursor-pointer overflow-hidden"
               onClick={() => setSelectedIndex(index)}
             >
-              <img 
+              <EncryptedImage 
                 src={img.url} 
                 alt={img.prompt} 
                 className="w-full h-full object-cover hover:scale-105 transition-transform duration-500"

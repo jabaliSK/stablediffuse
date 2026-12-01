@@ -5,6 +5,8 @@ if os.path.exists("/workspace"):
     os.environ.setdefault("HF_HOME", "/workspace/.cache/huggingface")
     os.makedirs("/workspace/.cache/huggingface", exist_ok=True)
 
+import io
+import base64
 import json
 import glob
 import torch
@@ -15,6 +17,8 @@ import re
 import random
 from datetime import datetime
 from typing import List, Optional
+
+from nacl.public import PublicKey, PrivateKey, Box
 
 from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
@@ -35,6 +39,42 @@ MODEL_ID = "black-forest-labs/FLUX.1-dev"
 # --- Global State ---
 GALLERY_CACHE = []
 CACHE_INITIALIZED = False
+
+# --- Vault Encryption State (Public-Key Only on Server) ---
+VAULT_PUBKEY_PATH = os.path.join(OUTPUT_DIR, ".vault_pubkey")
+VAULT_LOCK = threading.Lock()
+VAULT_PUBKEY: Optional[str] = None
+
+def load_vault_pubkey() -> Optional[str]:
+    global VAULT_PUBKEY
+    with VAULT_LOCK:
+        if os.path.exists(VAULT_PUBKEY_PATH):
+            try:
+                with open(VAULT_PUBKEY_PATH, "r") as f:
+                    key = f.read().strip()
+                if key:
+                    PublicKey(base64.b64decode(key))
+                    VAULT_PUBKEY = key
+                    return key
+            except Exception as e:
+                print(f"⚠️ Invalid stored vault public key ignored: {e}")
+        return VAULT_PUBKEY
+
+def get_vault_pubkey() -> Optional[str]:
+    with VAULT_LOCK:
+        return VAULT_PUBKEY
+
+def encrypt_bytes_for_vault(data: bytes, pubkey_b64: str) -> bytes:
+    """Encrypts bytes using ephemeral X25519 + XSalsa20-Poly1305 (NaCl Box).
+    Output format: [32-byte ephemeral_pk][24-byte nonce][ciphertext].
+    The server never sees or stores the private key.
+    """
+    recipient_pk = PublicKey(base64.b64decode(pubkey_b64))
+    ephemeral_sk = PrivateKey.generate()
+    box = Box(ephemeral_sk, recipient_pk)
+    return bytes(ephemeral_sk.public_key) + box.encrypt(data)
+
+load_vault_pubkey()
 
 # Continuous Generation Server State (survives mobile browser sleep/disconnect)
 CONTINUOUS_LOCK = threading.Lock()
@@ -208,13 +248,22 @@ def apply_photoshoot_variance(base_prompt: str) -> str:
     return f"{cleaned}, {pose}, {expr}, {light}"
 
 # --- Core Logic ---
-def save_image_with_metadata(img, meta, run_dir):
+def save_image_with_metadata(img, meta, run_dir, pubkey_b64: Optional[str] = None):
     pnginfo = PngInfo()
     for k, v in meta.items():
         pnginfo.add_text(str(k), str(v))
     
     file_path = os.path.join(run_dir, meta["file"])
-    img.save(file_path, format="PNG", pnginfo=pnginfo)
+    if pubkey_b64:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG", pnginfo=pnginfo)
+        encrypted_blob = encrypt_bytes_for_vault(buf.getvalue(), pubkey_b64)
+        buf.close()
+        with open(file_path, "wb") as ef:
+            ef.write(encrypted_blob)
+            ef.flush()
+    else:
+        img.save(file_path, format="PNG", pnginfo=pnginfo)
     return file_path
 
 def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
@@ -236,6 +285,7 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
         response_data = []
         manifest_path = os.path.join(run_dir, "manifest.jsonl")
         total_generated = 0
+        vault_pubkey = get_vault_pubkey()
         
         with open(manifest_path, "a") as f:
             while total_generated < batch_size:
@@ -272,32 +322,59 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
                 for j, img in enumerate(chunk_images):
                     img_idx = total_generated + j
                     seed_val = chunk_seeds[j]
-                    meta = {
-                        "file": f"image_{img_idx}.png",
+                    ext = "enc" if vault_pubkey else "png"
+                    filename = f"image_{img_idx}.{ext}"
+                    url = f"/images/{run_folder}/{filename}"
+                    sensitive_meta = {
+                        "file": filename,
                         "seed": seed_val,
                         "prompt": req_dict['prompt'],
                         "params": req_dict,
                         "timestamp": ts,
-                        "url": f"/images/{run_folder}/image_{img_idx}.png"
+                        "url": url,
                     }
-                    save_image_with_metadata(img, meta, run_dir)
-                    f.write(json.dumps(meta) + "\n")
+                    save_image_with_metadata(img, sensitive_meta, run_dir, vault_pubkey)
+
+                    if vault_pubkey:
+                        enc_meta_b64 = base64.b64encode(
+                            encrypt_bytes_for_vault(json.dumps(sensitive_meta).encode("utf-8"), vault_pubkey)
+                        ).decode("ascii")
+                        stored_record = {
+                            "file": filename,
+                            "timestamp": ts,
+                            "url": url,
+                            "encrypted": True,
+                            "encrypted_meta": enc_meta_b64,
+                        }
+                        response_item = {
+                            "url": url,
+                            "encrypted": True,
+                            "encrypted_meta": enc_meta_b64,
+                        }
+                    else:
+                        stored_record = sensitive_meta
+                        response_item = {
+                            "url": url,
+                            "seed": seed_val,
+                        }
+
+                    f.write(json.dumps(stored_record) + "\n")
                     f.flush()
-                    GALLERY_CACHE.insert(0, meta)
-                    
-                    response_data.append({
-                        "url": f"/images/{run_folder}/image_{img_idx}.png",
-                        "seed": seed_val
-                    })
+                    GALLERY_CACHE.insert(0, stored_record)
+                    response_data.append(response_item)
                 
                 total_generated += current_chunk
                 
         return response_data
 
+class VaultPubkeyRequest(BaseModel):
+    pubkey: str
+
 def continuous_worker(params: dict):
     """Server-side worker: keeps generating images on GPU even if mobile client disconnects."""
     global CONTINUOUS_RUNNING, CONTINUOUS_STATS
-    print(f"🔄 [Background Worker] Continuous generation started for prompt: {params.get('prompt')[:40]}...")
+    label = "[Encrypted Vault Active]" if get_vault_pubkey() else f"{params.get('prompt', '')[:40]}..."
+    print(f"🔄 [Background Worker] Continuous generation started: {label}")
     
     while True:
         with CONTINUOUS_LOCK:
@@ -354,8 +431,37 @@ def health_check():
     return {
         "status": "online",
         "device": manager.device,
-        "vram_allocated": f"{torch.cuda.memory_allocated() / 1024**2:.2f} MB" if manager.device == "cuda" else "N/A"
+        "vram_allocated": f"{torch.cuda.memory_allocated() / 1024**2:.2f} MB" if manager.device == "cuda" else "N/A",
+        "vault_enabled": get_vault_pubkey() is not None,
     }
+
+@app.get("/vault/status")
+def vault_status():
+    pubkey = get_vault_pubkey()
+    return {
+        "enabled": pubkey is not None,
+        "pubkey": pubkey,
+    }
+
+@app.post("/vault/pubkey")
+def set_vault_pubkey(req: VaultPubkeyRequest):
+    global VAULT_PUBKEY
+    try:
+        raw = base64.b64decode(req.pubkey.strip())
+        if len(raw) != 32:
+            raise ValueError("Public key must be 32 bytes")
+        PublicKey(raw)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Invalid X25519 public key: {e}")
+
+    cleaned = req.pubkey.strip()
+    with VAULT_LOCK:
+        with open(VAULT_PUBKEY_PATH, "w") as f:
+            f.write(cleaned)
+        VAULT_PUBKEY = cleaned
+
+    print("🔐 Vault public key registered (images will be encrypted before touching disk).")
+    return {"status": "ok", "enabled": True, "pubkey": cleaned}
 
 @app.post("/generate")
 async def generate(req: GenerationRequest):
@@ -391,7 +497,7 @@ def start_continuous(req: GenerationRequest):
         CONTINUOUS_RUNNING = True
         CONTINUOUS_STATS = {
             "active": True,
-            "prompt": req.prompt,
+            "prompt": "[Encrypted]" if get_vault_pubkey() else req.prompt,
             "total_generated": 0,
             "last_image": None,
             "started_at": datetime.now().isoformat()

@@ -48,7 +48,7 @@ npm install
 
 # 5. Install backend Python dependencies (FLUX requires diffusers>=0.30, transformers, peft for LoRA)
 cd ../..
-pip install "fastapi[all]" uvicorn "diffusers>=0.30.0" "transformers>=4.43.0" peft accelerate sentencepiece protobuf Pillow
+pip install "fastapi[all]" uvicorn "diffusers>=0.30.0" "transformers>=4.43.0" peft accelerate sentencepiece protobuf Pillow pynacl
 python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null || pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
 
 # 6. Start backend without --reload (reload triggers crash/restart when images are saved into outputs/)

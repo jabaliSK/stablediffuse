@@ -1,4 +1,5 @@
 import { API_URL } from '../config';
+import { decryptBase64Json } from './vault';
 
 export interface ImageMeta {
   id: string;
@@ -7,6 +8,7 @@ export interface ImageMeta {
   seed: number;
   steps: number;
   cfg: number;
+  encrypted?: boolean;
 }
 
 export const generateImages = async (params: any): Promise<ImageMeta[]> => {
@@ -25,14 +27,22 @@ export const generateImages = async (params: any): Promise<ImageMeta[]> => {
   }
   const data = await response.json();
   
-  return data.images.map((img: any) => ({
-    ...img,
-    id: img.id || Math.random().toString(36).substring(7),
-    url: img.url.startsWith('http') ? img.url : `${API_URL}${img.url}`,
-    prompt: params.prompt,
-    steps: params.steps,
-    cfg: params.guidance
-  }));
+  return data.images.map((img: any) => {
+    const decrypted = img.encrypted && img.encrypted_meta
+      ? decryptBase64Json<any>(img.encrypted_meta)
+      : null;
+
+    return {
+      ...img,
+      id: img.id || Math.random().toString(36).substring(7),
+      url: img.url.startsWith('http') ? img.url : `${API_URL}${img.url}`,
+      prompt: decrypted?.prompt || params.prompt,
+      seed: decrypted?.seed ?? img.seed,
+      steps: decrypted?.params?.steps ?? params.steps,
+      cfg: decrypted?.params?.guidance ?? params.guidance,
+      encrypted: Boolean(img.encrypted),
+    };
+  });
 };
 
 export interface ContinuousStatus {
@@ -75,12 +85,20 @@ export const fetchGallery = async (): Promise<ImageMeta[]> => {
   if (!response.ok) throw new Error('Failed to fetch gallery');
   const data = await response.json();
   
-  return data.map((img: any) => ({
-    ...img,
-    id: img.id || Math.random().toString(36).substring(7),
-    url: img.url.startsWith('http') ? img.url : `${API_URL}${img.url}`,
-    steps: img.params?.steps || img.steps || 28,
-    cfg: img.params?.guidance || img.cfg || img.guidance || 6.5,
-    prompt: img.prompt || img.params?.prompt || ''
-  }));
+  return data.map((img: any) => {
+    const decrypted = img.encrypted && img.encrypted_meta
+      ? decryptBase64Json<any>(img.encrypted_meta)
+      : null;
+
+    return {
+      ...img,
+      id: img.id || Math.random().toString(36).substring(7),
+      url: img.url.startsWith('http') ? img.url : `${API_URL}${img.url}`,
+      seed: decrypted?.seed ?? img.seed ?? 0,
+      steps: decrypted?.params?.steps || img.params?.steps || img.steps || 25,
+      cfg: decrypted?.params?.guidance || img.params?.guidance || img.cfg || img.guidance || 3.5,
+      prompt: decrypted?.prompt || img.prompt || img.params?.prompt || (img.encrypted ? '[Encrypted — Unlock Vault to view]' : ''),
+      encrypted: Boolean(img.encrypted),
+    };
+  });
 };
