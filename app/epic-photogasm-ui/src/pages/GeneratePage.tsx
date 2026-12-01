@@ -28,12 +28,16 @@ const countTokens = (text: string): number => {
   return matches ? matches.length : 0;
 };
 
+const DEFAULT_NEG_PROMPT =
+  'blurry, low quality, distorted, deformed, extra limbs, watermark, text, logo, bad anatomy';
+
 export default function GeneratePage() {
   const [prompt, setPrompt] = useState('');
+  const [negativePrompt, setNegativePrompt] = useState(DEFAULT_NEG_PROMPT);
   const [batchSize, setBatchSize] = useState<number | string>(1);
   const [aspectIndex, setAspectIndex] = useState(0); // Default to Full Body 9:16
-  const [steps, setSteps] = useState(25); // FLUX.1-dev standard is 20-30 steps
-  const [guidance, setGuidance] = useState(3.5); // FLUX.1-dev guidance scale
+  const [steps, setSteps] = useState(25); // SDXL DPM++ 2M Karras sweet spot: 20-30 steps
+  const [guidance, setGuidance] = useState(7.0); // SDXL default guidance scale
   const [seed, setSeed] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [autoVariance, setAutoVariance] = useState(true); // Photoshoot mode: active ONLY in continuous mode
@@ -54,9 +58,8 @@ export default function GeneratePage() {
   const tokenCount = countTokens(prompt);
 
   const getTokenColor = (count: number) => {
-    if (count > 512) return 'text-red-400 font-bold';
-    if (count > 450) return 'text-amber-400 font-medium';
-    if (count > 77) return 'text-indigo-400 font-medium';
+    if (count > 77) return 'text-red-400 font-bold';
+    if (count > 60) return 'text-amber-400 font-medium';
     return 'text-zinc-400';
   };
 
@@ -92,6 +95,7 @@ export default function GeneratePage() {
 
   const getPayload = (isContinuous = false) => ({
     prompt,
+    negative_prompt: negativePrompt,
     width: selectedAspect.width,
     height: selectedAspect.height,
     batch_size: typeof batchSize === 'number' ? batchSize : (parseInt(batchSize as string) || 1),
@@ -184,7 +188,7 @@ export default function GeneratePage() {
             <label className="block text-xs font-medium text-zinc-400 uppercase tracking-wider">Prompt</label>
             <div className="flex items-center gap-2">
               <span className={`text-[11px] font-mono px-2 py-0.5 rounded-md bg-zinc-900 border border-white/5 ${getTokenColor(tokenCount)}`}>
-                {tokenCount} / 512 tokens
+                {tokenCount} / 77 tokens
               </span>
             </div>
           </div>
@@ -288,37 +292,47 @@ export default function GeneratePage() {
           </button>
           
           {showAdvanced && (
-            <div className="p-4 pt-2 border-t border-white/5 mt-2">
+            <div className="p-4 pt-2 border-t border-white/5 mt-2 space-y-3">
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1.5">
                   <div className="flex justify-between items-center">
                     <label className="text-[11px] font-medium text-zinc-400">Steps</label>
-                    <span className="text-[10px] text-zinc-500">15-20 fast, 25 fine</span>
+                    <span className="text-[10px] text-zinc-500">20 fast, 25-30 fine</span>
                   </div>
                   <input
                     type="number"
                     min="1"
-                    max="50"
+                    max="60"
                     value={steps}
-                    onChange={(e) => setSteps(parseInt(e.target.value) || 20)}
+                    onChange={(e) => setSteps(parseInt(e.target.value) || 25)}
                     className="w-full bg-zinc-900/50 border border-white/10 rounded-xl p-2.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 font-mono"
                   />
                 </div>
                 <div className="space-y-1.5">
                   <div className="flex justify-between items-center">
                     <label className="text-[11px] font-medium text-zinc-400">Guidance (CFG)</label>
-                    <span className="text-[10px] text-zinc-500">3.5 default</span>
+                    <span className="text-[10px] text-zinc-500">7.0 default</span>
                   </div>
                   <input
                     type="number"
                     step="0.5"
                     min="1.0"
-                    max="10.0"
+                    max="15.0"
                     value={guidance}
-                    onChange={(e) => setGuidance(parseFloat(e.target.value) || 3.5)}
+                    onChange={(e) => setGuidance(parseFloat(e.target.value) || 7.0)}
                     className="w-full bg-zinc-900/50 border border-white/10 rounded-xl p-2.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 font-mono"
                   />
                 </div>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-[11px] font-medium text-zinc-400">Negative Prompt</label>
+                <textarea
+                  value={negativePrompt}
+                  onChange={(e) => setNegativePrompt(e.target.value)}
+                  placeholder="Elements to avoid..."
+                  rows={2}
+                  className="w-full bg-zinc-900/50 border border-white/10 rounded-xl p-2.5 text-xs text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/50 resize-none"
+                />
               </div>
             </div>
           )}

@@ -126,7 +126,7 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
           {resolvedUrl ? (
             <a
               href={resolvedUrl}
-              download={currentImage.encrypted ? `flux_${currentImage.seed || 'image'}.png` : undefined}
+              download={currentImage.encrypted ? `sdxl_${currentImage.seed || 'image'}.png` : undefined}
               target={currentImage.encrypted ? undefined : '_blank'}
               rel={currentImage.encrypted ? undefined : 'noopener noreferrer'}
               className="p-2 bg-white/10 hover:bg-white/20 text-zinc-300 rounded-full transition-colors flex items-center justify-center min-w-[44px] min-h-[44px]"

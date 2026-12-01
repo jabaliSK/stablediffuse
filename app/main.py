@@ -26,16 +26,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from diffusers import FluxPipeline
+from diffusers import StableDiffusionXLPipeline, DPMSolverMultistepScheduler
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 # --- Configuration ---
-APP_TITLE = "FLUX.1 Dev API"
+APP_TITLE = "SDXL API"
 OUTPUT_DIR = "outputs"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-MODEL_ID = "black-forest-labs/FLUX.1-dev"
+MODEL_ID = os.environ.get("MODEL_ID", "stabilityai/stable-diffusion-xl-base-1.0")
+DEFAULT_NEG_PROMPT = "blurry, low quality, distorted, deformed, extra limbs, watermark, text, logo, bad anatomy"
 
 # --- Global State ---
 GALLERY_LOCK = threading.Lock()
@@ -95,10 +96,11 @@ class ModelManager:
     def __init__(self):
         self.pipe = None
         self.device = "cuda" if torch.cuda.is_available() else "cpu"
-        self.dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
+        self.dtype = torch.float16 if self.device == "cuda" else torch.float32
+        self.parallel_chunk = 1
 
     def load_model(self):
-        print(f"🚀 Loading FLUX.1-dev model {MODEL_ID} on {self.device}...")
+        print(f"🚀 Loading SDXL model {MODEL_ID} on {self.device}...")
         
         # Enable Ampere/Ada TensorFloat-32 (TF32) and CuDNN benchmark for massive speedups
         if torch.cuda.is_available():
@@ -107,47 +109,67 @@ class ModelManager:
             torch.backends.cudnn.benchmark = True
             print("⚡ TF32 matrix multiplication & CuDNN benchmark enabled.")
         
-        # Load the pipeline from HuggingFace (support both newer `dtype` and older `torch_dtype`)
+        # Load SDXL pipeline from HuggingFace (try fp16 safetensors variant first on CUDA)
+        load_kwargs = {"use_safetensors": True}
+        if self.device == "cuda":
+            load_kwargs["variant"] = "fp16"
+
         try:
-            pipe = FluxPipeline.from_pretrained(
+            pipe = StableDiffusionXLPipeline.from_pretrained(
                 MODEL_ID,
-                dtype=self.dtype
+                torch_dtype=self.dtype,
+                **load_kwargs,
             )
-        except TypeError:
-            pipe = FluxPipeline.from_pretrained(
+        except Exception:
+            # Fallback for custom SDXL checkpoints without an fp16 variant
+            pipe = StableDiffusionXLPipeline.from_pretrained(
                 MODEL_ID,
-                torch_dtype=self.dtype
+                torch_dtype=self.dtype,
+                use_safetensors=True,
             )
+
+        # Use DPM++ 2M Karras for fast, sharp SDXL generation in ~25 steps
+        pipe.scheduler = DPMSolverMultistepScheduler.from_config(
+            pipe.scheduler.config,
+            use_karras_sigmas=True,
+        )
         
         if self.device == "cuda":
             total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
             print(f"Detected GPU with {total_vram_gb:.1f} GB VRAM")
             
-            # If less than 24GB, use CPU offload and VAE tiling
-            if total_vram_gb < 24:
+            # SDXL uses ~7GB VRAM in fp16, allowing higher parallel batch sizes
+            if total_vram_gb < 12:
                 pipe.enable_model_cpu_offload()
                 if hasattr(pipe, "vae") and pipe.vae is not None:
                     pipe.vae.enable_slicing()
                     pipe.vae.enable_tiling()
-                print("✅ Model CPU offload & VAE tiling enabled (<24GB VRAM).")
+                self.parallel_chunk = 1
+                print("✅ Model CPU offload & VAE tiling enabled (<12GB VRAM, parallel_chunk=1).")
             else:
                 pipe.to("cuda")
-                # On 24GB+ GPUs (like A6000 48GB), VAE tiling is disabled to eliminate 2-4s latency per image
-                if hasattr(pipe, "vae") and pipe.vae is not None:
-                    pipe.vae.disable_slicing()
-                    pipe.vae.disable_tiling()
-                print("✅ Model loaded fully into GPU VRAM (VAE tiling disabled for instant decode).")
+                if total_vram_gb >= 24:
+                    self.parallel_chunk = 4
+                    if hasattr(pipe, "vae") and pipe.vae is not None:
+                        pipe.vae.disable_slicing()
+                        pipe.vae.disable_tiling()
+                else:
+                    self.parallel_chunk = 2
+                    if hasattr(pipe, "vae") and pipe.vae is not None:
+                        pipe.vae.enable_slicing()
+                print(f"✅ SDXL loaded fully into GPU VRAM (parallel_chunk={self.parallel_chunk}).")
         else:
             pipe.to("cpu")
+            self.parallel_chunk = 1
             
         self.pipe = pipe
-        print(f"✅ FLUX.1 Dev Ready.")
+        print("✅ SDXL Ready.")
 
     def warmup(self):
         """Warm up CUDA kernels and pipeline at startup to eliminate first-request latency."""
         if not self.pipe or self.device != "cuda":
             return
-        print("🔥 Warming up FLUX pipeline on GPU...")
+        print("🔥 Warming up SDXL pipeline on GPU...")
         try:
             with torch.inference_mode():
                 self.pipe(
@@ -156,7 +178,6 @@ class ModelManager:
                     guidance_scale=1.0,
                     width=512,
                     height=512,
-                    max_sequence_length=64,
                 )
             torch.cuda.empty_cache()
             print("✅ GPU warmup complete.")
@@ -222,8 +243,9 @@ app.mount("/images", StaticFiles(directory=OUTPUT_DIR), name="images")
 # --- Schemas ---
 class GenerationRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
+    negative_prompt: Optional[str] = DEFAULT_NEG_PROMPT
     steps: Optional[int] = Field(default=25, ge=1, le=100)
-    guidance: Optional[float] = Field(default=3.5, ge=0.0, le=20.0)
+    guidance: Optional[float] = Field(default=7.0, ge=0.0, le=20.0)
     width: Optional[int] = Field(default=1024, ge=256, le=2048)
     height: Optional[int] = Field(default=1024, ge=256, le=2048)
     batch_size: Optional[int] = Field(default=1, ge=1, le=12)
@@ -319,16 +341,18 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
     global GALLERY_CACHE
     
     with GPU_LOCK:
-        # Ensure dimensions are clamped and multiples of 16 (required for Flux DiT)
-        width = max(256, min(2048, (int(req_dict.get('width') or 1024) // 16) * 16))
-        height = max(256, min(2048, (int(req_dict.get('height') or 1024) // 16) * 16))
+        # Ensure dimensions are clamped and multiples of 8 (required for SDXL)
+        width = max(256, min(2048, (int(req_dict.get('width') or 1024) // 8) * 8))
+        height = max(256, min(2048, (int(req_dict.get('height') or 1024) // 8) * 8))
         steps = max(1, min(100, int(req_dict.get('steps') or 25)))
-        guidance = float(req_dict.get('guidance') if req_dict.get('guidance') is not None else 3.5)
+        guidance = float(req_dict.get('guidance') if req_dict.get('guidance') is not None else 7.0)
+        negative_prompt = req_dict.get('negative_prompt')
+        if negative_prompt is None:
+            negative_prompt = DEFAULT_NEG_PROMPT
         batch_size = max(1, min(12, int(req_dict.get('batch_size') or 1)))
         
-        # On 48GB A6000, parallel batch of 2 cuts generation time by ~45% per image pair
-        can_parallel = torch.cuda.is_available() and (torch.cuda.get_device_properties(0).total_memory / (1024**3) >= 30)
-        parallel_chunk = 2 if can_parallel else 1
+        # SDXL parallel batching: 4 on 24GB+ GPUs, 2 on 12-23GB, 1 on <12GB/CPU
+        parallel_chunk = manager.parallel_chunk
         
         response_data = []
         manifest_path = os.path.join(run_dir, "manifest.jsonl")
@@ -345,11 +369,11 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
                         generators = [torch.Generator(device="cpu").manual_seed(s) for s in chunk_seeds]
                         output = manager.pipe(
                             prompt=req_dict['prompt'],
+                            negative_prompt=negative_prompt,
                             num_inference_steps=steps,
                             guidance_scale=guidance,
                             width=width,
                             height=height,
-                            max_sequence_length=512,
                             num_images_per_prompt=current_chunk,
                             generator=generators,
                         )
@@ -358,11 +382,11 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
                         generator = torch.Generator(device="cpu").manual_seed(chunk_seeds[0])
                         output = manager.pipe(
                             prompt=req_dict['prompt'],
+                            negative_prompt=negative_prompt,
                             num_inference_steps=steps,
                             guidance_scale=guidance,
                             width=width,
                             height=height,
-                            max_sequence_length=512,
                             generator=generator,
                         )
                         chunk_images = output.images
@@ -450,7 +474,7 @@ def continuous_worker(params: dict):
                 iter_prompt = apply_photoshoot_variance(iter_prompt)
                 
             chunk_params["prompt"] = iter_prompt
-            chunk_params["batch_size"] = min(2, int(params.get("batch_size") or 1))
+            chunk_params["batch_size"] = min(manager.parallel_chunk, int(params.get("batch_size") or 1))
             
             results = generate_and_save_sync(chunk_params, base_seed, ts, run_dir, run_folder)
             
@@ -473,7 +497,9 @@ def continuous_worker(params: dict):
 def health_check():
     return {
         "status": "online",
+        "model": MODEL_ID,
         "device": manager.device,
+        "parallel_chunk": manager.parallel_chunk,
         "vram_allocated": f"{torch.cuda.memory_allocated() / 1024**2:.2f} MB" if manager.device == "cuda" else "N/A",
         "vault_enabled": get_vault_pubkey() is not None,
     }

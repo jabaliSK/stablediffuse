@@ -117,7 +117,7 @@ export const fetchGallery = async (): Promise<ImageMeta[]> => {
       url: fullUrl,
       seed: decrypted?.seed ?? img.seed ?? 0,
       steps: decrypted?.params?.steps ?? img.params?.steps ?? img.steps ?? 25,
-      cfg: decrypted?.params?.guidance ?? img.params?.guidance ?? img.cfg ?? img.guidance ?? 3.5,
+      cfg: decrypted?.params?.guidance ?? img.params?.guidance ?? img.cfg ?? img.guidance ?? 7.0,
       prompt: decrypted?.prompt || img.prompt || img.params?.prompt || (img.encrypted ? '[Encrypted — Unlock Vault to view]' : ''),
       encrypted: Boolean(img.encrypted),
     };
