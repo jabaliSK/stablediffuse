@@ -62,4 +62,4 @@ echo "Frontend started (logs: frontend.log)"
 
 echo "=== Setup complete! ==="
 echo "Open in your browser: http://$IP:$FRONTEND_PORT"
-tail -f stablediffuse/backend.log
+tail -f ../../backend.log

@@ -3,9 +3,26 @@ import nacl from 'tweetnacl';
 const SK_STORAGE_KEY = 'stablediffuse_vault_sk';
 const PK_STORAGE_KEY = 'stablediffuse_vault_pk';
 
-// In-memory cache of decrypted blob URLs keyed by encrypted file URL
+// Bounded LRU cache of decrypted blob URLs keyed by encrypted file URL
+const MAX_CACHED_BLOBS = 200;
 const decryptedUrlCache = new Map<string, string>();
 const inFlightDecrypts = new Map<string, Promise<string>>();
+
+function cacheDecryptedBlobUrl(url: string, blobUrl: string) {
+  if (decryptedUrlCache.has(url)) {
+    decryptedUrlCache.delete(url);
+  } else if (decryptedUrlCache.size >= MAX_CACHED_BLOBS) {
+    const oldestKey = decryptedUrlCache.keys().next().value;
+    if (oldestKey) {
+      const oldestBlobUrl = decryptedUrlCache.get(oldestKey);
+      if (oldestBlobUrl?.startsWith('blob:')) {
+        URL.revokeObjectURL(oldestBlobUrl);
+      }
+      decryptedUrlCache.delete(oldestKey);
+    }
+  }
+  decryptedUrlCache.set(url, blobUrl);
+}
 
 export function uint8ToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -101,7 +118,12 @@ export async function resolveEncryptedImageUrl(url: string): Promise<string> {
   }
 
   const cached = decryptedUrlCache.get(url);
-  if (cached) return cached;
+  if (cached) {
+    // Refresh LRU position
+    decryptedUrlCache.delete(url);
+    decryptedUrlCache.set(url, cached);
+    return cached;
+  }
 
   const existingPromise = inFlightDecrypts.get(url);
   if (existingPromise) return existingPromise;
@@ -115,9 +137,9 @@ export async function resolveEncryptedImageUrl(url: string): Promise<string> {
       if (!plain) {
         throw new Error('Unable to decrypt image (missing or wrong private key)');
       }
-      const blob = new Blob([plain], { type: 'image/png' });
+      const blob = new Blob([plain as BlobPart], { type: 'image/png' });
       const blobUrl = URL.createObjectURL(blob);
-      decryptedUrlCache.set(url, blobUrl);
+      cacheDecryptedBlobUrl(url, blobUrl);
       return blobUrl;
     } finally {
       inFlightDecrypts.delete(url);
@@ -150,8 +172,20 @@ export async function syncVaultWithServer(apiUrl: string): Promise<VaultSyncStat
         const kp = generateVaultKeypair();
         localPk = kp.publicKey;
       }
-      await registerPubkeyOnServer(apiUrl, localPk);
-      return { status: 'unlocked', pubkey: localPk };
+      try {
+        await registerPubkeyOnServer(apiUrl, localPk, false);
+        return { status: 'unlocked', pubkey: localPk };
+      } catch {
+        // Another client may have registered a key concurrently; re-fetch status
+        const retryRes = await fetch(`${apiUrl}/vault/status`);
+        if (!retryRes.ok) return { status: 'offline' };
+        const retryData = await retryRes.json();
+        const latestPubkey: string | null = retryData.pubkey || null;
+        if (!latestPubkey) return { status: 'offline' };
+        return latestPubkey === localPk
+          ? { status: 'unlocked', pubkey: localPk }
+          : { status: 'mismatch', serverPubkey: latestPubkey, localPubkey: localPk };
+      }
     }
 
     if (!localSk || !localPk) {
@@ -168,11 +202,15 @@ export async function syncVaultWithServer(apiUrl: string): Promise<VaultSyncStat
   }
 }
 
-export async function registerPubkeyOnServer(apiUrl: string, pubkey: string): Promise<void> {
+export async function registerPubkeyOnServer(
+  apiUrl: string,
+  pubkey: string,
+  overwrite = false
+): Promise<void> {
   const res = await fetch(`${apiUrl}/vault/pubkey`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ pubkey }),
+    body: JSON.stringify({ pubkey, overwrite }),
   });
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));

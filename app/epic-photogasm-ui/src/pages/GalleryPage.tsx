@@ -61,7 +61,7 @@ export default function GalleryPage() {
         <div className="grid grid-cols-5 gap-1">
           {images.map((img, index) => (
             <motion.div
-              key={img.id || index}
+              key={img.id}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               className="aspect-square bg-zinc-900 relative cursor-pointer overflow-hidden"

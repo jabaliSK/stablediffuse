@@ -15,15 +15,16 @@ import threading
 import time
 import re
 import random
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import List, Optional
+from typing import Optional
 
 from nacl.public import PublicKey, PrivateKey, Box
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from diffusers import FluxPipeline
 from PIL import Image
@@ -37,6 +38,7 @@ os.makedirs(OUTPUT_DIR, exist_ok=True)
 MODEL_ID = "black-forest-labs/FLUX.1-dev"
 
 # --- Global State ---
+GALLERY_LOCK = threading.Lock()
 GALLERY_CACHE = []
 CACHE_INITIALIZED = False
 
@@ -105,11 +107,17 @@ class ModelManager:
             torch.backends.cudnn.benchmark = True
             print("⚡ TF32 matrix multiplication & CuDNN benchmark enabled.")
         
-        # Load the pipeline from HuggingFace
-        pipe = FluxPipeline.from_pretrained(
-            MODEL_ID,
-            dtype=self.dtype
-        )
+        # Load the pipeline from HuggingFace (support both newer `dtype` and older `torch_dtype`)
+        try:
+            pipe = FluxPipeline.from_pretrained(
+                MODEL_ID,
+                dtype=self.dtype
+            )
+        except TypeError:
+            pipe = FluxPipeline.from_pretrained(
+                MODEL_ID,
+                torch_dtype=self.dtype
+            )
         
         if self.device == "cuda":
             total_vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
@@ -157,13 +165,54 @@ class ModelManager:
 
 manager = ModelManager()
 
+def init_gallery_cache():
+    global GALLERY_CACHE, CACHE_INITIALIZED
+    with GALLERY_LOCK:
+        if CACHE_INITIALIZED:
+            return list(GALLERY_CACHE)
+
+    all_records = []
+    manifests = glob.glob(os.path.join(OUTPUT_DIR, "**/manifest.jsonl"), recursive=True)
+
+    for manifest in manifests:
+        folder = os.path.basename(os.path.dirname(manifest))
+        with open(manifest, "r", encoding="utf-8") as f:
+            for line in f:
+                try:
+                    data = json.loads(line)
+                    if "url" not in data and "file" in data:
+                        data["url"] = f"/images/{folder}/{data['file']}"
+                    all_records.append(data)
+                except json.JSONDecodeError:
+                    continue
+
+    with GALLERY_LOCK:
+        if not CACHE_INITIALIZED:
+            existing_urls = {item.get("url") for item in GALLERY_CACHE if item.get("url")}
+            merged = list(GALLERY_CACHE) + [
+                rec for rec in all_records if rec.get("url") not in existing_urls
+            ]
+            GALLERY_CACHE = sorted(merged, key=lambda x: x.get("timestamp", ""), reverse=True)
+            CACHE_INITIALIZED = True
+        return list(GALLERY_CACHE)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global CONTINUOUS_RUNNING
+    manager.load_model()
+    manager.warmup()
+    init_gallery_cache()
+    yield
+    with CONTINUOUS_LOCK:
+        CONTINUOUS_RUNNING = False
+
 # --- FastAPI Setup ---
-app = FastAPI(title=APP_TITLE)
+app = FastAPI(title=APP_TITLE, lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], 
-    allow_credentials=True,
+    allow_origins=["*"],
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -172,18 +221,16 @@ app.mount("/images", StaticFiles(directory=OUTPUT_DIR), name="images")
 
 # --- Schemas ---
 class GenerationRequest(BaseModel):
-    prompt: str
-    steps: Optional[int] = 25
-    guidance: Optional[float] = 3.5
-    width: Optional[int] = 1024
-    height: Optional[int] = 1024
+    prompt: str = Field(..., min_length=1)
+    steps: Optional[int] = Field(default=25, ge=1, le=100)
+    guidance: Optional[float] = Field(default=3.5, ge=0.0, le=20.0)
+    width: Optional[int] = Field(default=1024, ge=256, le=2048)
+    height: Optional[int] = Field(default=1024, ge=256, le=2048)
     batch_size: Optional[int] = Field(default=1, ge=1, le=12)
     seed: Optional[int] = None
-    negative_prompt: Optional[str] = None
     auto_variance: Optional[bool] = False  # Photoshoot mode toggle (active ONLY in continuous mode)
 
-    class Config:
-        extra = "ignore"
+    model_config = ConfigDict(extra="ignore")
 
 # --- Continuous Variance Engine (Options 1 & 2) ---
 VARIANCE_POOLS = {
@@ -241,11 +288,12 @@ def apply_photoshoot_variance(base_prompt: str) -> str:
     """Appends subtle photoshoot variance (pose, expression, hair, lighting) to prompt (Option 1)."""
     pose = random.choice(VARIANCE_POOLS["poses"])
     expr = random.choice(VARIANCE_POOLS["expressions"])
+    hair = random.choice(VARIANCE_POOLS["hair"])
     light = random.choice(VARIANCE_POOLS["lighting"])
     
     # Clean ending punctuation before appending subtle variation
     cleaned = base_prompt.rstrip(',. ')
-    return f"{cleaned}, {pose}, {expr}, {light}"
+    return f"{cleaned}, {pose}, {expr}, {hair}, {light}"
 
 # --- Core Logic ---
 def save_image_with_metadata(img, meta, run_dir, pubkey_b64: Optional[str] = None):
@@ -271,10 +319,10 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
     global GALLERY_CACHE
     
     with GPU_LOCK:
-        # Ensure dimensions are multiples of 16 (required for Flux DiT)
-        width = (int(req_dict.get('width') or 1024) // 16) * 16
-        height = (int(req_dict.get('height') or 1024) // 16) * 16
-        steps = int(req_dict.get('steps') or 25)
+        # Ensure dimensions are clamped and multiples of 16 (required for Flux DiT)
+        width = max(256, min(2048, (int(req_dict.get('width') or 1024) // 16) * 16))
+        height = max(256, min(2048, (int(req_dict.get('height') or 1024) // 16) * 16))
+        steps = max(1, min(100, int(req_dict.get('steps') or 25)))
         guidance = float(req_dict.get('guidance') if req_dict.get('guidance') is not None else 3.5)
         batch_size = max(1, min(12, int(req_dict.get('batch_size') or 1)))
         
@@ -287,7 +335,7 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
         total_generated = 0
         vault_pubkey = get_vault_pubkey()
         
-        with open(manifest_path, "a") as f:
+        with open(manifest_path, "a", encoding="utf-8") as f:
             while total_generated < batch_size:
                 current_chunk = min(parallel_chunk, batch_size - total_generated)
                 chunk_seeds = [base_seed + total_generated + j for j in range(current_chunk)]
@@ -360,7 +408,8 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
 
                     f.write(json.dumps(stored_record) + "\n")
                     f.flush()
-                    GALLERY_CACHE.insert(0, stored_record)
+                    with GALLERY_LOCK:
+                        GALLERY_CACHE.insert(0, stored_record)
                     response_data.append(response_item)
                 
                 total_generated += current_chunk
@@ -369,6 +418,7 @@ def generate_and_save_sync(req_dict, base_seed, ts, run_dir, run_folder):
 
 class VaultPubkeyRequest(BaseModel):
     pubkey: str
+    overwrite: bool = False
 
 def continuous_worker(params: dict):
     """Server-side worker: keeps generating images on GPU even if mobile client disconnects."""
@@ -419,13 +469,6 @@ def continuous_worker(params: dict):
     print("🛑 [Background Worker] Continuous generation stopped.")
 
 # --- Endpoints ---
-@app.on_event("startup")
-async def startup_event():
-    manager.load_model()
-    manager.warmup()
-    # Pre-warm the gallery cache
-    _ = await get_gallery()
-
 @app.get("/health")
 def health_check():
     return {
@@ -446,17 +489,22 @@ def vault_status():
 @app.post("/vault/pubkey")
 def set_vault_pubkey(req: VaultPubkeyRequest):
     global VAULT_PUBKEY
+    cleaned = req.pubkey.strip()
     try:
-        raw = base64.b64decode(req.pubkey.strip())
+        raw = base64.b64decode(cleaned)
         if len(raw) != 32:
             raise ValueError("Public key must be 32 bytes")
         PublicKey(raw)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Invalid X25519 public key: {e}")
 
-    cleaned = req.pubkey.strip()
     with VAULT_LOCK:
-        with open(VAULT_PUBKEY_PATH, "w") as f:
+        if VAULT_PUBKEY and VAULT_PUBKEY != cleaned and not req.overwrite:
+            raise HTTPException(
+                status_code=409,
+                detail="Vault public key already configured on server. Confirm key rotation to overwrite.",
+            )
+        with open(VAULT_PUBKEY_PATH, "w", encoding="utf-8") as f:
             f.write(cleaned)
         VAULT_PUBKEY = cleaned
 
@@ -465,10 +513,15 @@ def set_vault_pubkey(req: VaultPubkeyRequest):
 
 @app.post("/generate")
 async def generate(req: GenerationRequest):
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+    if manager.pipe is None:
+        raise HTTPException(status_code=503, detail="Model is still loading")
+
     base_seed = req.seed if req.seed is not None else torch.randint(0, 2**31 - 1, (1,)).item()
     
     try:
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         req_dict = req.model_dump() if hasattr(req, "model_dump") else req.dict()
         
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -490,24 +543,43 @@ async def generate(req: GenerationRequest):
 @app.post("/continuous/start")
 def start_continuous(req: GenerationRequest):
     global CONTINUOUS_RUNNING, CONTINUOUS_STATS
+    if not req.prompt.strip():
+        raise HTTPException(status_code=400, detail="Prompt cannot be empty")
+    if manager.pipe is None:
+        raise HTTPException(status_code=503, detail="Model is still loading")
+
     with CONTINUOUS_LOCK:
         if CONTINUOUS_RUNNING:
-            return {"status": "already_running", "stats": CONTINUOUS_STATS}
+            return {"status": "already_running", "stats": dict(CONTINUOUS_STATS)}
         
+        vault_pubkey = get_vault_pubkey()
+        enc_prompt_b64 = (
+            base64.b64encode(
+                encrypt_bytes_for_vault(
+                    json.dumps({"prompt": req.prompt}).encode("utf-8"),
+                    vault_pubkey,
+                )
+            ).decode("ascii")
+            if vault_pubkey
+            else None
+        )
+
         CONTINUOUS_RUNNING = True
         CONTINUOUS_STATS = {
             "active": True,
-            "prompt": "[Encrypted]" if get_vault_pubkey() else req.prompt,
+            "prompt": "" if vault_pubkey else req.prompt,
+            "encrypted": bool(vault_pubkey),
+            "encrypted_prompt": enc_prompt_b64,
             "total_generated": 0,
             "last_image": None,
-            "started_at": datetime.now().isoformat()
+            "started_at": datetime.now().isoformat(),
         }
         
         req_dict = req.model_dump() if hasattr(req, "model_dump") else req.dict()
         thread = threading.Thread(target=continuous_worker, args=(req_dict,), daemon=True)
         thread.start()
         
-    return {"status": "started", "stats": CONTINUOUS_STATS}
+        return {"status": "started", "stats": dict(CONTINUOUS_STATS)}
 
 @app.post("/continuous/stop")
 def stop_continuous():
@@ -515,39 +587,21 @@ def stop_continuous():
     with CONTINUOUS_LOCK:
         CONTINUOUS_RUNNING = False
         CONTINUOUS_STATS["active"] = False
-    return {"status": "stopped", "stats": CONTINUOUS_STATS}
+        return {"status": "stopped", "stats": dict(CONTINUOUS_STATS)}
 
 @app.get("/continuous/status")
 def get_continuous_status():
     with CONTINUOUS_LOCK:
-        return CONTINUOUS_STATS
+        return dict(CONTINUOUS_STATS)
 
 @app.get("/gallery")
 async def get_gallery():
-    global GALLERY_CACHE, CACHE_INITIALIZED
-    
-    if CACHE_INITIALIZED:
-        return GALLERY_CACHE
+    with GALLERY_LOCK:
+        if CACHE_INITIALIZED:
+            return list(GALLERY_CACHE)
 
-    all_records = []
-    manifests = glob.glob(os.path.join(OUTPUT_DIR, "**/manifest.jsonl"), recursive=True)
-    
-    for manifest in manifests:
-        folder = os.path.basename(os.path.dirname(manifest))
-        with open(manifest, "r") as f:
-            for line in f:
-                try:
-                    data = json.loads(line)
-                    if "url" not in data:
-                        data["url"] = f"/images/{folder}/{data['file']}"
-                    all_records.append(data)
-                except json.JSONDecodeError:
-                    continue
-                
-    GALLERY_CACHE = sorted(all_records, key=lambda x: x.get("timestamp", ""), reverse=True)
-    CACHE_INITIALIZED = True
-    
-    return GALLERY_CACHE
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, init_gallery_cache)
 
 if __name__ == "__main__":
     import uvicorn

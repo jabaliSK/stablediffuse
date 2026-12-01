@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'motion/react';
-import { Wand2, Loader2, Play, Square, SlidersHorizontal, CheckCircle2, Images, Sparkles } from 'lucide-react';
+import { Wand2, Loader2, Play, Square, SlidersHorizontal, Images, Sparkles } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import EncryptedImage from '../components/EncryptedImage';
 import { 
@@ -48,6 +48,7 @@ export default function GeneratePage() {
     prompt: '',
     total_generated: 0
   });
+  const hasHydratedPromptRef = useRef(false);
 
   const selectedAspect = ASPECT_RATIOS[aspectIndex];
   const tokenCount = countTokens(prompt);
@@ -67,11 +68,16 @@ export default function GeneratePage() {
         const status = await getContinuousStatus();
         if (isMounted) {
           setContinuousStatus(status);
-          if (status.active && status.prompt && !prompt) {
-            setPrompt(status.prompt);
+          if (status.active) {
+            if (status.prompt && !hasHydratedPromptRef.current) {
+              hasHydratedPromptRef.current = true;
+              setPrompt((prev) => (prev.trim() ? prev : status.prompt));
+            }
+          } else {
+            hasHydratedPromptRef.current = false;
           }
         }
-      } catch (err) {
+      } catch {
         // Server might still be booting or idle
       }
     };
@@ -390,9 +396,9 @@ export default function GeneratePage() {
             <Link to="/gallery" className="text-xs text-indigo-400 hover:underline">View All in Gallery →</Link>
           </div>
           <div className="grid grid-cols-2 gap-3">
-            {results.map((img, i) => (
+            {results.map((img) => (
               <motion.div
-                key={i}
+                key={img.id}
                 initial={{ opacity: 0, scale: 0.9 }}
                 animate={{ opacity: 1, scale: 1 }}
                 transition={{ delay: 0.05 }}

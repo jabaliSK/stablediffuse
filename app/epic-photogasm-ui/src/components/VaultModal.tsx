@@ -47,10 +47,26 @@ export default function VaultModal({ isOpen, onClose, vaultState, onVaultUpdated
     if (!importInput.trim()) return;
     setBusy(true);
     try {
+      const serverPk =
+        vaultState.status === 'unlocked'
+          ? vaultState.pubkey
+          : vaultState.status === 'needs_key' || vaultState.status === 'mismatch'
+            ? vaultState.serverPubkey
+            : null;
+
       const kp = importVaultSecretKey(importInput.trim());
-      await registerPubkeyOnServer(API_URL, kp.publicKey);
       setImportInput('');
-      setSuccess('Private key imported & synced. Reloading gallery...');
+
+      if (!serverPk) {
+        await registerPubkeyOnServer(API_URL, kp.publicKey, false).catch(() => {});
+        setSuccess('Private key imported & synced with server.');
+      } else if (kp.publicKey === serverPk) {
+        setSuccess('Private key imported & vault unlocked!');
+      } else {
+        setSuccess(
+          'Private key saved locally for decrypting matching images (server active key was not overwritten).'
+        );
+      }
       onVaultUpdated();
     } catch (err: any) {
       setError(err.message || 'Invalid private key');
@@ -59,13 +75,37 @@ export default function VaultModal({ isOpen, onClose, vaultState, onVaultUpdated
     }
   };
 
+  const handleSyncLocalToServer = async () => {
+    if (!localPk) return;
+    setError(null);
+    setSuccess(null);
+    setBusy(true);
+    try {
+      await registerPubkeyOnServer(API_URL, localPk, true);
+      setSuccess('Server updated to encrypt new images with this device key.');
+      onVaultUpdated();
+    } catch (err: any) {
+      setError(err.message || 'Failed to update server public key');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRotate = async () => {
+    if (
+      localSk &&
+      !window.confirm(
+        'Generate a new keypair for future images? Back up your current private key first so older encrypted images remain viewable.'
+      )
+    ) {
+      return;
+    }
     setError(null);
     setSuccess(null);
     setBusy(true);
     try {
       const kp = generateVaultKeypair();
-      await registerPubkeyOnServer(API_URL, kp.publicKey);
+      await registerPubkeyOnServer(API_URL, kp.publicKey, true);
       setSuccess('New keypair generated & registered on server.');
       onVaultUpdated();
     } catch (err: any) {
@@ -107,13 +147,25 @@ export default function VaultModal({ isOpen, onClose, vaultState, onVaultUpdated
         {(vaultState.status === 'needs_key' || vaultState.status === 'mismatch') && (
           <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 flex items-start gap-2.5 text-xs text-amber-200">
             <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
-            <div>
-              <p className="font-semibold text-amber-300">
-                {vaultState.status === 'needs_key' ? 'Private Key Required' : 'Key Mismatch'}
-              </p>
-              <p className="text-amber-200/80 mt-0.5">
-                The server is encrypting images with a public key that doesn&apos;t match this browser. Paste your backed-up Private Key below to decrypt them, or generate a new keypair for future images.
-              </p>
+            <div className="space-y-2">
+              <div>
+                <p className="font-semibold text-amber-300">
+                  {vaultState.status === 'needs_key' ? 'Private Key Required' : 'Key Mismatch'}
+                </p>
+                <p className="text-amber-200/80 mt-0.5">
+                  The server is encrypting images with a public key that doesn&apos;t match this browser. Paste your backed-up Private Key below to decrypt them, or switch the server to use a different key for future images.
+                </p>
+              </div>
+              {vaultState.status === 'mismatch' && localPk && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={handleSyncLocalToServer}
+                  className="px-2.5 py-1.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/30 text-[11px] font-medium text-amber-200 transition-colors"
+                >
+                  Use This Browser&apos;s Key on Server
+                </button>
+              )}
             </div>
           </div>
         )}

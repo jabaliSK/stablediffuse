@@ -1,6 +1,6 @@
-import { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { X, ChevronLeft, ChevronRight, Info, ExternalLink } from 'lucide-react';
+import { X, ChevronLeft, ChevronRight, Info, ExternalLink, Download } from 'lucide-react';
 import { ImageMeta } from '../services/api';
 import { resolveEncryptedImageUrl } from '../services/vault';
 
@@ -19,15 +19,34 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
   const [[page, direction], setPage] = useState([initialIndex, 0]);
   const [showInfo, setShowInfo] = useState(false);
   const [isZoomed, setIsZoomed] = useState(false);
-  const [lastTap, setLastTap] = useState(0);
+  const lastTapRef = useRef(0);
+  const pointerStartRef = useRef<{ x: number; y: number } | null>(null);
+  const trackedIdRef = useRef<string | null>(images[initialIndex]?.id ?? null);
 
-  // Wrap around index
-  const imageIndex = ((page % images.length) + images.length) % images.length;
+  // Wrap around index safely
+  const imageIndex = images.length > 0 ? ((page % images.length) + images.length) % images.length : 0;
+
+  // Keep the active slide anchored if background polling prepends new images
+  useEffect(() => {
+    if (images.length === 0 || !trackedIdRef.current) return;
+    if (images[imageIndex]?.id !== trackedIdRef.current) {
+      const movedIdx = images.findIndex((img) => img.id === trackedIdRef.current);
+      if (movedIdx !== -1 && movedIdx !== imageIndex) {
+        setPage([movedIdx, 0]);
+      }
+    }
+  }, [images, imageIndex]);
 
   const paginate = useCallback((newDirection: number) => {
-    setPage([page + newDirection, newDirection]);
+    if (images.length === 0) return;
+    setPage(([prevPage]) => {
+      const nextPage = prevPage + newDirection;
+      const nextIndex = ((nextPage % images.length) + images.length) % images.length;
+      trackedIdRef.current = images[nextIndex]?.id ?? null;
+      return [nextPage, newDirection];
+    });
     setIsZoomed(false);
-  }, [page]);
+  }, [images]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -39,14 +58,24 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [paginate, onClose]);
 
-  const handleTap = (e?: React.PointerEvent | React.MouseEvent) => {
-    if (e) e.stopPropagation();
+  const handlePointerDown = (e: React.PointerEvent) => {
+    pointerStartRef.current = { x: e.clientX, y: e.clientY };
+  };
+
+  const handlePointerUp = (e: React.PointerEvent) => {
+    e.stopPropagation();
+    const start = pointerStartRef.current;
+    pointerStartRef.current = null;
+    if (!start) return;
+    const dist = Math.hypot(e.clientX - start.x, e.clientY - start.y);
+    if (dist > 10) return; // Ignore drags/swipes
+
     const now = Date.now();
-    if (now - lastTap < 300) {
-      setIsZoomed(!isZoomed);
-      setLastTap(0);
+    if (now - lastTapRef.current < 300) {
+      setIsZoomed((z) => !z);
+      lastTapRef.current = 0;
     } else {
-      setLastTap(now);
+      lastTapRef.current = now;
     }
   };
 
@@ -78,6 +107,8 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
     };
   }, [currentImage?.url]);
 
+  if (!currentImage) return null;
+
   return (
     <motion.div
       initial={{ opacity: 0 }}
@@ -92,16 +123,27 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
         </div>
         <div className="flex items-center gap-4 pointer-events-auto">
           {/* Open / download decrypted image */}
-          <a 
-            href={resolvedUrl || '#'}
-            download={currentImage.encrypted ? `flux_${currentImage.seed || 'image'}.png` : undefined}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="p-2 bg-white/10 hover:bg-white/20 text-zinc-300 rounded-full transition-colors flex items-center justify-center min-w-[44px] min-h-[44px]"
-            title="Open original image"
-          >
-            <ExternalLink className="w-5 h-5" />
-          </a>
+          {resolvedUrl ? (
+            <a
+              href={resolvedUrl}
+              download={currentImage.encrypted ? `flux_${currentImage.seed || 'image'}.png` : undefined}
+              target={currentImage.encrypted ? undefined : '_blank'}
+              rel={currentImage.encrypted ? undefined : 'noopener noreferrer'}
+              className="p-2 bg-white/10 hover:bg-white/20 text-zinc-300 rounded-full transition-colors flex items-center justify-center min-w-[44px] min-h-[44px]"
+              title={currentImage.encrypted ? 'Download decrypted image' : 'Open original image'}
+            >
+              {currentImage.encrypted ? <Download className="w-5 h-5" /> : <ExternalLink className="w-5 h-5" />}
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="p-2 bg-white/5 text-zinc-600 rounded-full flex items-center justify-center min-w-[44px] min-h-[44px] cursor-not-allowed"
+              title="Image locked or loading"
+            >
+              <ExternalLink className="w-5 h-5" />
+            </button>
+          )}
           
           <button 
             onClick={() => setShowInfo(!showInfo)}
@@ -120,63 +162,66 @@ export default function Carousel({ images, initialIndex, onClose }: CarouselProp
       </div>
 
       {/* Image Container */}
-      <div 
+      <div
         className="relative w-full h-full flex items-center justify-center overflow-hidden touch-none"
-        onClick={handleTap}
+        onPointerDown={handlePointerDown}
+        onPointerUp={handlePointerUp}
       >
         <AnimatePresence initial={false} custom={direction}>
-          <motion.img
-            key={page}
-            src={resolvedUrl || undefined}
-            custom={direction}
-            variants={{
-              enter: (direction: number) => ({
-                x: direction > 0 ? 1000 : -1000,
-                opacity: 0,
-                scale: 1,
-                y: 0
-              }),
-              center: {
-                zIndex: 1,
-                x: 0,
-                y: 0,
-                opacity: 1,
-                scale: isZoomed ? 2.5 : 1
-              },
-              exit: (direction: number) => ({
-                zIndex: 0,
-                x: direction < 0 ? 1000 : -1000,
-                opacity: 0,
-                scale: 1,
-                y: 0
-              })
-            }}
-            initial="enter"
-            animate="center"
-            exit="exit"
-            transition={{
-              x: { type: "spring", stiffness: 300, damping: 30 },
-              y: { type: "spring", stiffness: 300, damping: 30 },
-              opacity: { duration: 0.2 },
-              scale: { type: "spring", stiffness: 300, damping: 30 }
-            }}
-            drag={isZoomed ? true : "x"}
-            dragConstraints={isZoomed ? { left: -500, right: 500, top: -500, bottom: 500 } : { left: 0, right: 0 }}
-            dragElastic={isZoomed ? 0.2 : 1}
-            onDragEnd={(e, { offset, velocity }) => {
-              if (isZoomed) return;
-              const swipe = swipePower(offset.x, velocity.x);
-              if (swipe < -swipeConfidenceThreshold) {
-                paginate(1);
-              } else if (swipe > swipeConfidenceThreshold) {
-                paginate(-1);
-              }
-            }}
-            className={`absolute max-w-full max-h-full object-contain ${isZoomed ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
-            alt={currentImage.prompt}
-            onClick={(e) => e.stopPropagation()}
-            onPointerDown={handleTap} 
-          />
+          {resolvedUrl && (
+            <motion.img
+              key={currentImage.id || page}
+              src={resolvedUrl}
+              custom={direction}
+              variants={{
+                enter: (direction: number) => ({
+                  x: direction > 0 ? 1000 : -1000,
+                  opacity: 0,
+                  scale: 1,
+                  y: 0
+                }),
+                center: {
+                  zIndex: 1,
+                  x: 0,
+                  y: 0,
+                  opacity: 1,
+                  scale: isZoomed ? 2.5 : 1
+                },
+                exit: (direction: number) => ({
+                  zIndex: 0,
+                  x: direction < 0 ? 1000 : -1000,
+                  opacity: 0,
+                  scale: 1,
+                  y: 0
+                })
+              }}
+              initial="enter"
+              animate="center"
+              exit="exit"
+              transition={{
+                x: { type: "spring", stiffness: 300, damping: 30 },
+                y: { type: "spring", stiffness: 300, damping: 30 },
+                opacity: { duration: 0.2 },
+                scale: { type: "spring", stiffness: 300, damping: 30 }
+              }}
+              drag={isZoomed ? true : "x"}
+              dragConstraints={isZoomed ? { left: -500, right: 500, top: -500, bottom: 500 } : { left: 0, right: 0 }}
+              dragElastic={isZoomed ? 0.2 : 1}
+              onDragEnd={(_e, { offset, velocity }) => {
+                if (isZoomed) return;
+                const swipe = swipePower(offset.x, velocity.x);
+                if (swipe < -swipeConfidenceThreshold) {
+                  paginate(1);
+                } else if (swipe > swipeConfidenceThreshold) {
+                  paginate(-1);
+                }
+              }}
+              className={`absolute max-w-full max-h-full object-contain ${isZoomed ? 'cursor-grab active:cursor-grabbing' : 'cursor-default'}`}
+              alt={currentImage.prompt}
+              onPointerDown={handlePointerDown}
+              onPointerUp={handlePointerUp}
+            />
+          )}
         </AnimatePresence>
       </div>
 
